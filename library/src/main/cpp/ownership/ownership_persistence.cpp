@@ -39,11 +39,13 @@ bool WriteAll(int fd, const void* data, size_t size) {
   }
   return true;
 }
-Record Pack(const FileOwner& owner, uint64_t sequence) {
+// Android assigns device numbers of dm devices such as /data at boot, so the
+// rootfs device is stored as 0 to keep records valid across reboots.
+Record Pack(const FileOwner& owner, uint64_t sequence, uint64_t root_device) {
   Record r{};
   Encode(r.data(), kMagic, 8);
   Encode(r.data() + 8, sequence, 8);
-  Encode(r.data() + 16, owner.device, 8);
+  Encode(r.data() + 16, owner.device == root_device ? 0 : owner.device, 8);
   Encode(r.data() + 24, owner.inode, 8);
   Encode(r.data() + 32, owner.birth_seconds, 8);
   Encode(r.data() + 40, owner.birth_nanoseconds, 4);
@@ -53,8 +55,9 @@ Record Pack(const FileOwner& owner, uint64_t sequence) {
   Encode(r.data() + 60, Checksum(r.data(), 60), 4);
   return r;
 }
-FileOwner Unpack(const Record& r) {
-  return {Decode(r.data() + 16, 8), Decode(r.data() + 24, 8),
+FileOwner Unpack(const Record& r, uint64_t root_device) {
+  const uint64_t device = Decode(r.data() + 16, 8);
+  return {device ? device : root_device, Decode(r.data() + 24, 8),
       Decode(r.data() + 32, 8), uint32_t(Decode(r.data() + 40, 4)),
       uint32_t(Decode(r.data() + 44, 4)), uint32_t(Decode(r.data() + 48, 4)),
       uint32_t(Decode(r.data() + 52, 4))};
@@ -101,7 +104,7 @@ bool OwnershipStore::SetLocked(
   if (journal_fd_ < 0)
     journal_fd_ = openat(directory_fd_, "journal",
         O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-  const auto record = Pack(owner, shared_->sequence + 1);
+  const auto record = Pack(owner, shared_->sequence + 1, root_device_);
   bool       ok     = journal_fd_ >= 0 &&
                       WriteAll(journal_fd_, record.data(), record.size()) &&
                       (!durable || fdatasync(journal_fd_) == 0);
@@ -152,7 +155,7 @@ bool OwnershipStore::Replay() {
         break;
       }
       const uint64_t sequence = Decode(r.data() + 8, 8);
-      FileOwner      owner    = Unpack(r);
+      FileOwner      owner    = Unpack(r, root_device_);
       if (snapshot) {
         if (offset == 0) {
           if (owner.inode != 0) {
@@ -199,12 +202,12 @@ bool OwnershipStore::CheckpointLocked() {
     used += record.size();
     return true;
   };
-  bool ok = append(Pack({}, shared_->sequence));
+  bool ok = append(Pack({}, shared_->sequence, root_device_));
   for (const auto& owner : shared_->files) {
     if (!ok)
       break;
     if (owner.inode)
-      ok = append(Pack(owner, shared_->sequence));
+      ok = append(Pack(owner, shared_->sequence, root_device_));
   }
   ok = ok && WriteAll(fd, buffer.data(), used);
   ok = ok && fsync(fd) == 0;

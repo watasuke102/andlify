@@ -65,6 +65,24 @@ int main(int argc, char** argv) {
     statx_error = original_statx_error;
     assert(!store.Identify(root+"/missing",&owner) && errno==ENOENT);
   }
+  {
+    // The rootfs device number can change at reboot, so records must not
+    // persist it.
+    const std::string moved = root+"-device";
+    fs::create_directories(moved+"/etc");
+    std::ofstream(moved+"/etc/passwd") << "root:x:0:0:root:/root:/bin/sh\n";
+    std::ofstream(moved+"/etc/group") << "root:x:0:\n";
+    OwnershipStore store;assert(store.Open(moved,true));FileOwner owner;
+    assert(store.Identify(moved+"/etc/passwd",&owner));owner.uid=1000;assert(store.Set(owner));
+    for (const char* name : {"snapshot","journal"}) {
+      std::ifstream input(moved+".andlify-owners/"+name,std::ios::binary);
+      char record[64];size_t count=0;
+      while (input.read(record,sizeof(record))) {
+        uint64_t device=0;memcpy(&device,record+16,sizeof(device));assert(device==0);++count;
+      }
+      assert(count>0);
+    }
+  }
   FileOwner privileged;
   FileOwner file;
   {

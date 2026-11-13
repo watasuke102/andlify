@@ -46,7 +46,9 @@ Ownership is stored beside the rootfs in `<canonical-rootfs>.andlify-owners`:
   binds and anonymous `O_TMPFILE` creation are registered at syscall exit.
 
 The table records virtual UID, GID and mode per device/inode. Hard links share
-an entry and rename preserves it. Unlinked entries remain available for open
+an entry and rename preserves it. Persisted records store the rootfs device
+as 0 and resolve it to the current device when loaded, because Android assigns
+dm device numbers (including the one backing `/data`) at boot. Unlinked entries remain available for open
 file descriptors and are pruned when the next session group starts. Startup
 uses `statx` birth timestamps, when available, to reject stale records for
 reused inode numbers. If birth time or `statx` is unavailable, ownership falls

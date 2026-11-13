@@ -68,6 +68,7 @@ class OwnershipStore {
   int                             lease_fd_     = -1;
   int                             memory_fd_    = -1;
   int                             directory_fd_ = -1;
+  uint64_t                        root_device_  = 0;
   std::string                     root_;
   std::string                     directory_;
   bool SetLocked(const FileOwner& owner, bool durable,

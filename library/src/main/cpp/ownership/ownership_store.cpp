@@ -95,7 +95,11 @@ bool OwnershipStore::Open(const std::string& root, bool prepare_user) {
     return false;
   root_ = canonical;
   free(canonical);
-  directory_ = root_ + ".andlify-owners";
+  struct stat root_info{};
+  if (stat(root_.c_str(), &root_info) != 0)
+    return false;
+  root_device_ = root_info.st_dev;
+  directory_   = root_ + ".andlify-owners";
   if (mkdir(directory_.c_str(), 0700) != 0 && errno != EEXIST)
     return false;
   directory_fd_ =
