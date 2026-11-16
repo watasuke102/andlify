@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/audit.h>
+#include <linux/fanotify.h>
 #include <linux/filter.h>
 #include <linux/memfd.h>
 #include <linux/netlink.h>
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -137,6 +139,10 @@ constexpr uint64_t    kSysFchmod              = 52;
 constexpr uint64_t    kSysFchown              = 55;
 constexpr uint64_t    kSysUmask               = 166;
 constexpr uint64_t    kSysFchmodat2           = 452;
+constexpr uint64_t    kSysInotifyAddWatch     = 27;
+constexpr uint64_t    kSysFanotifyMark        = 263;
+constexpr uint64_t    kSysNameToHandleAt      = 264;
+constexpr uint64_t    kSysOpenTree            = 428;
 // Every syscall inspected at entry or exit, including those handled by
 // PrepareFileOperation. The others never stop the tracee, so a handler for a
 // new syscall must also add it here. getpid and eventfd2 appear only as
@@ -156,7 +162,8 @@ constexpr uint64_t    kTracedSyscalls[]       = {kSysSetxattr, kSysLsetxattr,
     kSysSetresgid, kSysGetresgid, kSysSetfsuid, kSysSetfsgid, kSysGetgroups,
     kSysSetgroups, kSysGetrlimit, kSysSetrlimit, kSysPrctl, kSysClone,
     kSysUnshare, kSysClone3, kSysGetuid, kSysGeteuid, kSysGetgid, kSysGetegid,
-    kSysIoctl, kSysGetcwd, kSysUmask};
+    kSysIoctl, kSysGetcwd, kSysUmask, kSysInotifyAddWatch, kSysFanotifyMark,
+    kSysNameToHandleAt, kSysOpenTree};
 constexpr uint64_t    kTcgets                 = 0x5401;
 constexpr uint64_t    kTcsets                 = 0x5402;
 constexpr uint64_t    kTcsetsw                = 0x5403;
@@ -787,6 +794,7 @@ bool ShouldFollowFinalSymlink(
     case kSysNewfstatat:
     case kSysUtimensat:
     case kSysFaccessat2:
+    case kSysFchmodat2:
       return (regs.regs[3] & AT_SYMLINK_NOFOLLOW) == 0;
     case kSysFchownat:
       return (regs.regs[4] & AT_SYMLINK_NOFOLLOW) == 0;
@@ -794,6 +802,14 @@ bool ShouldFollowFinalSymlink(
       return (regs.regs[2] & AT_SYMLINK_NOFOLLOW) == 0;
     case kSysLinkat:
       return arg_index == 1 && (regs.regs[4] & AT_SYMLINK_FOLLOW) != 0;
+    case kSysOpenTree:
+      return (regs.regs[2] & AT_SYMLINK_NOFOLLOW) == 0;
+    case kSysInotifyAddWatch:
+      return (regs.regs[2] & IN_DONT_FOLLOW) == 0;
+    case kSysFanotifyMark:
+      return (regs.regs[1] & FAN_MARK_DONT_FOLLOW) == 0;
+    case kSysNameToHandleAt:
+      return (regs.regs[4] & AT_SYMLINK_FOLLOW) != 0;
     default:
       return true;
   }
@@ -2964,7 +2980,12 @@ void RewritePathArgumentsIfNeeded(pid_t pid,
     case kSysChdir:
     case kSysExecve:
     case kSysStatfs:
+    case kSysTruncate:
       RewritePathArgument(pid, normalized_rootfs, state, states, regs, 0, -1,
+          kStackScratchOffset);
+      return;
+    case kSysInotifyAddWatch:
+      RewritePathArgument(pid, normalized_rootfs, state, states, regs, 1, -1,
           kStackScratchOffset);
       return;
     case kSysMknodat:
@@ -2979,7 +3000,14 @@ void RewritePathArgumentsIfNeeded(pid_t pid,
     case kSysUtimensat:
     case kSysStatx:
     case kSysFaccessat2:
+    case kSysFchmodat2:
+    case kSysNameToHandleAt:
+    case kSysOpenTree:
       RewritePathArgument(pid, normalized_rootfs, state, states, regs, 1, 0,
+          kStackScratchOffset);
+      return;
+    case kSysFanotifyMark:
+      RewritePathArgument(pid, normalized_rootfs, state, states, regs, 4, 3,
           kStackScratchOffset);
       return;
     case kSysOpenat2:
