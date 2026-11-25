@@ -50,9 +50,12 @@ bool IsPassthroughUnixPath(const std::string& path) {
     // Android does not provide the POSIX shared-memory directory to apps.
     return false;
   }
+  // Android external storage is exposed at the same paths as on the host.
   return path.rfind("/dev/", 0) == 0 || path == "/proc" ||
          path.rfind("/proc/", 0) == 0 || path == "/sys" ||
-         path.rfind("/sys/", 0) == 0;
+         path.rfind("/sys/", 0) == 0 || path == "/sdcard" ||
+         path.rfind("/sdcard/", 0) == 0 || path == "/storage" ||
+         path.rfind("/storage/", 0) == 0;
 }
 
 std::string RewritePathToRootfs(
