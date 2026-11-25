@@ -43,6 +43,7 @@
 #include <array>
 #include <charconv>
 #include <deque>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -459,6 +460,27 @@ bool SetRegs(pid_t pid, const user_pt_regs& regs) {
              &io) == 0;
 }
 
+// Maps a host path to the path seen by tracees. Returns false for host paths
+// that are neither in the rootfs nor passed through.
+bool MapRealPathToVirtual(const std::string& normalized_rootfs,
+    const std::string& real_path, std::string* virtual_path) {
+  if (real_path == normalized_rootfs) {
+    *virtual_path = "/";
+    return true;
+  }
+
+  const std::string rootfs_prefix = normalized_rootfs + "/";
+  if (real_path.rfind(rootfs_prefix, 0) == 0) {
+    *virtual_path = real_path.substr(normalized_rootfs.size());
+    return true;
+  }
+  if (IsPassthroughUnixPath(real_path)) {
+    *virtual_path = real_path;
+    return true;
+  }
+  return false;
+}
+
 bool ResolveVirtualPathBase(pid_t pid, int dir_fd,
     const std::string& normalized_rootfs, std::string* virtual_path) {
   if (virtual_path == nullptr) {
@@ -479,23 +501,7 @@ bool ResolveVirtualPathBase(pid_t pid, int dir_fd,
     return false;
   }
   resolved_path[resolved_size] = '\0';
-
-  const std::string real_path(resolved_path);
-  if (real_path == normalized_rootfs) {
-    *virtual_path = "/";
-    return true;
-  }
-
-  const std::string rootfs_prefix = normalized_rootfs + "/";
-  if (real_path.rfind(rootfs_prefix, 0) == 0) {
-    *virtual_path = real_path.substr(normalized_rootfs.size());
-    return true;
-  }
-  if (IsPassthroughUnixPath(real_path)) {
-    *virtual_path = real_path;
-    return true;
-  }
-  return false;
+  return MapRealPathToVirtual(normalized_rootfs, resolved_path, virtual_path);
 }
 
 std::string ResolveVirtualRelativePath(
@@ -634,6 +640,40 @@ std::string TranslateProcPath(pid_t               pid,
   return "/proc/" + std::to_string(getpid()) + "/fd/" + std::to_string(fd);
 }
 
+bool IsDotComponent(const std::string& component) {
+  return component == "." || component == "..";
+}
+
+std::vector<std::string> SplitPathComponents(std::string_view path) {
+  std::vector<std::string> components;
+  size_t                   start = 0;
+  while (start <= path.size()) {
+    const size_t slash = path.find('/', start);
+    const size_t end   = slash == std::string::npos ? path.size() : slash;
+    if (end != start) {
+      components.emplace_back(path.substr(start, end - start));
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    start = slash + 1;
+  }
+  return components;
+}
+
+// True for entries below /proc/<pid>/. Their symlinks are magic links whose
+// readlink text (e.g. "pipe:[1]") does not always name a path.
+bool IsProcessProcPath(const std::string& path) {
+  if (path.rfind("/proc/", 0) != 0)
+    return false;
+  const size_t separator = path.find('/', 6);
+  if (separator == std::string::npos || separator == 6)
+    return false;
+  return std::all_of(path.begin() + 6, path.begin() + separator, [](char c) {
+    return c >= '0' && c <= '9';
+  });
+}
+
 std::string ResolveVirtualSymlinks(const std::string& normalized_rootfs,
     const std::string& path, bool follow_final_symlink,
     bool                                          allow_passthrough = true,
@@ -698,10 +738,16 @@ std::string ResolveVirtualSymlinks(const std::string& normalized_rootfs,
     candidate_path.push_back('/');
     candidate_path.append(component);
 
-    if (states != nullptr && candidate_path == "/proc" &&
-        !pending_components.empty()) {
+    const bool passthrough =
+        allow_passthrough && IsPassthroughUnixPath(candidate_path);
+    if (passthrough && std::none_of(pending_components.begin(),
+                           pending_components.end(), IsDotComponent)) {
+      // Without "." or "..", the rest is resolved like any passthrough path.
       for (const auto& remaining : pending_components) {
         candidate_path += "/" + remaining;
+      }
+      if (requires_directory) {
+        candidate_path.push_back('/');
       }
       return ResolveVirtualSymlinks(normalized_rootfs, candidate_path,
           follow_final_symlink, true, states, pid, symlink_depth, permit);
@@ -713,13 +759,41 @@ std::string ResolveVirtualSymlinks(const std::string& normalized_rootfs,
       continue;
     }
 
+    if (passthrough) {
+      // A later ".." must apply to this component as seen by the tracee, so
+      // links that the tracer would read differently are translated here.
+      if (resolved_components.size() == 1 && resolved_components[0] == "proc" &&
+          (component == "self" || component == "thread-self")) {
+        if (states == nullptr) {
+          return path;
+        }
+        component      = std::to_string(pid);
+        candidate_path = "/proc/" + component;
+      }
+      if (states != nullptr) {
+        const std::string translated =
+            TranslateProcPath(pid, *states, candidate_path, true);
+        if (translated != candidate_path) {
+          if (++symlink_depth > kMaxSymlinkDepth) {
+            return path;
+          }
+          resolved_components.clear();
+          auto translated_components = SplitPathComponents(translated);
+          pending_components.insert(pending_components.begin(),
+              std::make_move_iterator(translated_components.begin()),
+              std::make_move_iterator(translated_components.end()));
+          continue;
+        }
+      }
+    }
+
     const std::string real_path =
         allow_passthrough ?
             RewritePathToRootfs(normalized_rootfs, candidate_path) :
             normalized_rootfs + candidate_path;
-    char          target[kPathReadLimit];
+    char          target_buffer[kPathReadLimit];
     const ssize_t target_size =
-        readlink(real_path.c_str(), target, sizeof(target) - 1);
+        readlink(real_path.c_str(), target_buffer, sizeof(target_buffer) - 1);
     if (target_size < 0) {
       resolved_components.emplace_back(std::move(component));
       continue;
@@ -727,32 +801,30 @@ std::string ResolveVirtualSymlinks(const std::string& normalized_rootfs,
     if (++symlink_depth > kMaxSymlinkDepth) {
       return path;
     }
-    target[target_size] = '\0';
-    if (target_size > 0 && target[target_size - 1] == '/') {
+    std::string target(target_buffer, target_size);
+    if (passthrough) {
+      // Host symlink targets are host paths.
+      if (IsAbsoluteUnixPath(target)) {
+        std::string virtual_target;
+        if (!MapRealPathToVirtual(normalized_rootfs, target, &virtual_target)) {
+          return path;
+        }
+        target = std::move(virtual_target);
+      } else if (IsProcessProcPath(candidate_path)) {
+        return path;
+      }
+    }
+    if (!target.empty() && target.back() == '/') {
       requires_directory = true;
     }
     if (IsAbsoluteUnixPath(target)) {
       resolved_components.clear();
     }
 
-    std::vector<std::string> target_components;
-    start = 0;
-    while (start <= static_cast<size_t>(target_size)) {
-      const size_t slash =
-          std::string_view(target, target_size).find('/', start);
-      const size_t end = slash == std::string::npos ? target_size : slash;
-      if (end != start) {
-        target_components.emplace_back(target + start, end - start);
-      }
-      if (slash == std::string::npos) {
-        break;
-      }
-      start = slash + 1;
-    }
-    for (auto it = target_components.rbegin(); it != target_components.rend();
-        ++it) {
-      pending_components.emplace_front(std::move(*it));
-    }
+    auto target_components = SplitPathComponents(target);
+    pending_components.insert(pending_components.begin(),
+        std::make_move_iterator(target_components.begin()),
+        std::make_move_iterator(target_components.end()));
   }
 
   if (resolved_components.empty()) {

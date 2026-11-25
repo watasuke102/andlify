@@ -1,5 +1,24 @@
 #include "path_rewrite.h"
 
+#include <string_view>
+
+namespace {
+bool HasDotComponent(const std::string& path) {
+  size_t start = 0;
+  while (start <= path.size()) {
+    const size_t slash = path.find('/', start);
+    const size_t end   = slash == std::string::npos ? path.size() : slash;
+    const std::string_view component(path.data() + start, end - start);
+    if (component == "." || component == "..")
+      return true;
+    if (slash == std::string::npos)
+      break;
+    start = slash + 1;
+  }
+  return false;
+}
+}  // namespace
+
 std::string NormalizeRootfsPrefix(const std::string& rootfs_path) {
   if (rootfs_path.empty()) {
     return "/";
@@ -17,6 +36,12 @@ bool IsAbsoluteUnixPath(const std::string& path) {
 }
 
 bool IsPassthroughUnixPath(const std::string& path) {
+  if (HasDotComponent(path)) {
+    // The host kernel would resolve "." and ".." in the host tree, so
+    // "/dev/../etc" would escape the rootfs. Such paths must be resolved
+    // component by component (see ResolveVirtualSymlinks) before deciding.
+    return false;
+  }
   if (path == "/dev" || path == "/dev/") {
     // Rewriting this directory avoids Permission Denied on ls /dev.
     return false;
