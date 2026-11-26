@@ -41,8 +41,12 @@ bool OwnershipStore::LookupTerminal(const struct stat& info, FileOwner* owner) {
 bool OwnershipStore::TerminalOwner(const std::string& path, bool follow,
     FileOwner* owner, const FileOwner* replacement) {
   int fd = open(path.c_str(), O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
-  if (fd < 0)
+  if (fd < 0) {
+    // A path that cannot be opened (e.g. one about to be created) is not an
+    // existing terminal; the kernel reports any real error for the syscall.
+    errno = ENOTTY;
     return false;
+  }
   struct stat   info{};
   struct statfs filesystem{};
   bool          valid = fstat(fd, &info) == 0 && fstatfs(fd, &filesystem) == 0;
