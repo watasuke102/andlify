@@ -1,5 +1,7 @@
 package com.andlify.library
 
+import android.content.Intent
+
 object ChrootNative {
     init {
         System.loadLibrary("andlify_chroot")
@@ -38,4 +40,14 @@ object ChrootNative {
     ): Int
 
     external fun stop_chroot(pid: Int)
+
+    /**
+     * Publishes an [Intent.ACTION_BATTERY_CHANGED] intent as /sys/class/power_supply of the
+     * rootfs, which Android apps cannot read from the host. Prefer [BatteryMonitor], which calls
+     * this for every battery change. Calls for the same rootfs must not run concurrently.
+     */
+    external fun publish_battery_intent(rootfsPath: String, intent: Intent): Boolean
+
+    /** Stops emulating /sys/class/power_supply, so the rootfs sees the host directory again. */
+    external fun remove_power_supply(rootfsPath: String): Boolean
 }

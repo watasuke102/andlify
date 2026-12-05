@@ -7,6 +7,7 @@
 #include <string>
 
 #include "ownership/ownership_store.h"
+#include "power_supply.h"
 #include "ptrace_engine.h"
 #include "rootfs_extractor.h"
 
@@ -108,6 +109,19 @@ jint JniStartChrootFunc(JNIEnv* env, jobject /*thiz*/, jstring extract_dst_path,
           static_cast<uint32_t>(uid), static_cast<uint32_t>(gid)));
 }
 
+jboolean JniPublishBatteryIntent(
+    JNIEnv* env, jobject /*thiz*/, jstring rootfs, jobject intent) {
+  return andlify::PublishBatteryIntent(
+             env, intent, JStringToUtf8(env, rootfs)) ?
+             JNI_TRUE :
+             JNI_FALSE;
+}
+
+jboolean JniRemovePowerSupply(JNIEnv* env, jobject /*thiz*/, jstring rootfs) {
+  return andlify::RemovePowerSupply(JStringToUtf8(env, rootfs)) ? JNI_TRUE :
+                                                                  JNI_FALSE;
+}
+
 }  // namespace
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
@@ -123,17 +137,21 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
   }
 
   static const JNINativeMethod methods[] = {
-      {"set_file_owner",      "(Ljava/lang/String;Ljava/lang/String;III)Z",
-       reinterpret_cast<void*>(JniSetFileOwner)                                                                       },
-      {"is_rootfs_extracted", "(Ljava/lang/String;)Z",
-       reinterpret_cast<void*>(JniIsRootfsExtracted)                                                                  },
-      {"extract_rootfs",      "(Ljava/lang/String;Ljava/lang/String;)Z",
-       reinterpret_cast<void*>(JniExtractRootfs)                                                                      },
-      {"start_chroot",        "(Ljava/lang/String;Ljava/lang/String;IIIII)I",
-       reinterpret_cast<void*>(JniStartChroot)                                                                        },
-      {"start_chroot_func",   "(Ljava/lang/String;Ljava/lang/Runnable;IIIII)I",
-       reinterpret_cast<void*>(JniStartChrootFunc)                                                                    },
-      {"stop_chroot",         "(I)V",                                           reinterpret_cast<void*>(JniStopChroot)},
+      {"set_file_owner",         "(Ljava/lang/String;Ljava/lang/String;III)Z",
+       reinterpret_cast<void*>(JniSetFileOwner)                                                                                    },
+      {"is_rootfs_extracted",    "(Ljava/lang/String;)Z",
+       reinterpret_cast<void*>(JniIsRootfsExtracted)                                                                               },
+      {"extract_rootfs",         "(Ljava/lang/String;Ljava/lang/String;)Z",
+       reinterpret_cast<void*>(JniExtractRootfs)                                                                                   },
+      {"start_chroot",           "(Ljava/lang/String;Ljava/lang/String;IIIII)I",
+       reinterpret_cast<void*>(JniStartChroot)                                                                                     },
+      {"start_chroot_func",      "(Ljava/lang/String;Ljava/lang/Runnable;IIIII)I",
+       reinterpret_cast<void*>(JniStartChrootFunc)                                                                                 },
+      {"publish_battery_intent",
+       "(Ljava/lang/String;Landroid/content/Intent;)Z",                            reinterpret_cast<void*>(JniPublishBatteryIntent)},
+      {"remove_power_supply",    "(Ljava/lang/String;)Z",
+       reinterpret_cast<void*>(JniRemovePowerSupply)                                                                               },
+      {"stop_chroot",            "(I)V",                                           reinterpret_cast<void*>(JniStopChroot)          },
   };
 
   if (env->RegisterNatives(

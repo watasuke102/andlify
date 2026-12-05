@@ -49,6 +49,15 @@ See `example/`.
 
 3. Include the necessary headers (like `ptrace_engine.h` and `rootfs_extractor.h`) directly from `3rdparty/andlify/library/src/main/cpp` in your C++ code to invoke the engine natively.
 
+### Battery status (`/sys/class/power_supply`, optional)
+
+Android apps cannot read the host `/sys/class/power_supply`. Andlify can emulate it from `Intent.ACTION_BATTERY_CHANGED`, which requires a `Context`, so it is opt-in; without it, the environment sees the host directory.
+
+- Kotlin: create `BatteryMonitor(context, rootfsPath)` on the main thread and `close()` it when it is no longer needed.
+- C++: call `andlify::PublishBatteryIntent(env, intent, rootfs)` (`power_supply.h`) for every received `ACTION_BATTERY_CHANGED` intent, and `andlify::RemovePowerSupply(rootfs)` to stop.
+
+The environment then sees `battery` (`type`, `status`, `health`, `present`, `capacity`, `technology`, `voltage_now`, `temp`, `cycle_count` when known, and `uevent`) and `ac`, `usb` and `wireless` (`type`, `online` and `uevent`) under `/sys/class/power_supply`. They are stored in `<canonical-rootfs>.andlify-power-supply`, beside the rootfs.
+
 ---
 
 ## Architecture

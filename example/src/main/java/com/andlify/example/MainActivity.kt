@@ -6,6 +6,7 @@ import android.widget.EditText
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.andlify.library.BatteryMonitor
 import com.andlify.library.ChrootNative
 import java.io.File
 import java.io.FileNotFoundException
@@ -30,6 +31,9 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var currentSession: ChrootSession? = null
+
+    // exposes /sys/class/power_supply to the rootfs; accessed only on the main thread
+    private var batteryMonitor: BatteryMonitor? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,6 +69,8 @@ class MainActivity : AppCompatActivity() {
         val session = currentSession
         currentSession = null
         session?.stop()
+        batteryMonitor?.close()
+        batteryMonitor = null
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -125,6 +131,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (batteryMonitor?.rootfsPath != extractPath) {
+            batteryMonitor?.close()
+            batteryMonitor = BatteryMonitor(this, extractPath)
+        }
         appendSystemMessage(getString(R.string.starting_session))
         ioExecutor.execute {
             if (!ChrootNative.is_rootfs_extracted(extractPath)) {

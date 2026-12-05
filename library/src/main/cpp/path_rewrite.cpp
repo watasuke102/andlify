@@ -1,5 +1,7 @@
 #include "path_rewrite.h"
 
+#include <unistd.h>
+
 #include <string_view>
 
 namespace {
@@ -16,6 +18,10 @@ bool HasDotComponent(const std::string& path) {
     start = slash + 1;
   }
   return false;
+}
+
+bool HasPathPrefix(const std::string& path, const std::string& prefix) {
+  return path == prefix || path.rfind(prefix + "/", 0) == 0;
 }
 }  // namespace
 
@@ -85,6 +91,14 @@ std::string RewritePathToRootfs(
     return normalized_rootfs + kOverflowGidBackingPath;
   }
 
+  if (HasPathPrefix(original_path, kPowerSupplyPath)) {
+    const std::string backing = normalized_rootfs + kPowerSupplyBackingSuffix;
+    // Without a published battery, the host directory stays visible.
+    if (access(backing.c_str(), F_OK) == 0) {
+      return backing + original_path.substr(sizeof(kPowerSupplyPath) - 1);
+    }
+  }
+
   if (original_path == normalized_rootfs ||
       original_path.rfind(normalized_rootfs + "/", 0) == 0) {
     return original_path;
@@ -95,6 +109,16 @@ std::string RewritePathToRootfs(
   }
 
   return normalized_rootfs + original_path;
+}
+
+bool MapPowerSupplyBackingPath(const std::string& normalized_rootfs,
+    const std::string& real_path, std::string* virtual_path) {
+  const std::string backing = normalized_rootfs + kPowerSupplyBackingSuffix;
+  if (!HasPathPrefix(real_path, backing)) {
+    return false;
+  }
+  *virtual_path = kPowerSupplyPath + real_path.substr(backing.size());
+  return true;
 }
 
 std::string BuildRealPathInRootfs(

@@ -478,7 +478,7 @@ bool MapRealPathToVirtual(const std::string& normalized_rootfs,
     *virtual_path = real_path;
     return true;
   }
-  return false;
+  return MapPowerSupplyBackingPath(normalized_rootfs, real_path, virtual_path);
 }
 
 bool ResolveVirtualPathBase(pid_t pid, int dir_fd,
@@ -1277,6 +1277,8 @@ bool MaybeEmulateProcReadlink(pid_t pid, const std::string& normalized_rootfs,
     } else if (result.rfind(normalized_rootfs + "/", 0) == 0) {
       result = MapRootfsPathToEmulatedRoot(
           *state, result.substr(normalized_rootfs.size()));
+    } else {
+      MapPowerSupplyBackingPath(normalized_rootfs, result, &result);
     }
   }
   if (regs->regs[3] == 0) {
