@@ -58,6 +58,15 @@ Android apps cannot read the host `/sys/class/power_supply`. Andlify can emulate
 
 The environment then sees `battery` (`type`, `status`, `health`, `present`, `capacity`, `technology`, `voltage_now`, `temp`, `cycle_count` when known, and `uevent`) and `ac`, `usb` and `wireless` (`type`, `online` and `uevent`) under `/sys/class/power_supply`. They are stored in `<canonical-rootfs>.andlify-power-supply`, beside the rootfs.
 
+### Netlink
+
+Android denies apps most netlink protocols. In the environment, `socket(AF_NETLINK, ...)` for a denied protocol fails with `EPROTONOSUPPORT`, as on a kernel built without it, instead of `EACCES`. Two denied protocols are emulated instead:
+
+- `NETLINK_KOBJECT_UEVENT`: sockets work but never receive uevents, so libudev monitors (e.g. Waybar's battery module) start and their users fall back to polling.
+- `NETLINK_GENERIC`: only the `nlctrl` family exists; resolving any other family fails with `ENOENT`.
+
+Replies of emulated sockets are returned by `recvfrom`/`recvmsg` without making the socket readable for `poll`, so programs that wait for readiness before reading a reply hang (libnl and libmnl read replies directly).
+
 ---
 
 ## Architecture

@@ -52,12 +52,14 @@
 
 #include "elf_exec.h"
 #include "filesystem/virtual_filesystem.h"
+#include "netlink_emulation.h"
 #include "ownership/ownership_store.h"
 #include "path_rewrite.h"
 #include "ptrace_memory.h"
 
 namespace {
-andlify::OwnershipStore* ownership = nullptr;
+andlify::OwnershipStore*  ownership = nullptr;
+andlify::NetlinkEmulation netlink_emulation;
 
 constexpr const char* kLogTag                 = "andlify-ptrace";
 constexpr uint64_t    kSysSetxattr            = 5;
@@ -99,6 +101,9 @@ constexpr uint64_t    kSysExecveat            = 281;
 constexpr uint64_t    kSysCapset              = 91;
 constexpr uint64_t    kSysSocket              = 198;
 constexpr uint64_t    kSysBind                = 200;
+constexpr uint64_t    kSysGetsockname         = 204;
+constexpr uint64_t    kSysGetpeername         = 205;
+constexpr uint64_t    kSysSetsockopt          = 208;
 constexpr uint64_t    kSysAccept              = 202;
 constexpr uint64_t    kSysConnect             = 203;
 constexpr uint64_t    kSysSendto              = 206;
@@ -157,14 +162,15 @@ constexpr uint64_t    kTracedSyscalls[]       = {kSysSetxattr, kSysLsetxattr,
     kSysOpenat, kSysReadlinkat, kSysNewfstatat, kSysFstat, kSysUtimensat,
     kSysRenameat2, kSysStatx, kSysOpenat2, kSysFaccessat2, kSysFchmodat2,
     kSysMountSetattr, kSysExecve, kSysExecveat, kSysCapset, kSysSocket,
-    kSysBind, kSysAccept, kSysConnect, kSysSendto, kSysRecvfrom, kSysGetsockopt,
-    kSysSendmsg, kSysRecvmsg, kSysAccept4, kSysPrlimit64, kSysSetregid,
-    kSysSetgid, kSysSetreuid, kSysSetuid, kSysSetresuid, kSysGetresuid,
-    kSysSetresgid, kSysGetresgid, kSysSetfsuid, kSysSetfsgid, kSysGetgroups,
-    kSysSetgroups, kSysGetrlimit, kSysSetrlimit, kSysPrctl, kSysClone,
-    kSysUnshare, kSysClone3, kSysGetuid, kSysGeteuid, kSysGetgid, kSysGetegid,
-    kSysIoctl, kSysGetcwd, kSysUmask, kSysInotifyAddWatch, kSysFanotifyMark,
-    kSysNameToHandleAt, kSysOpenTree};
+    kSysBind, kSysAccept, kSysConnect, kSysGetsockname, kSysGetpeername,
+    kSysSendto, kSysRecvfrom, kSysSetsockopt, kSysGetsockopt, kSysSendmsg,
+    kSysRecvmsg, kSysAccept4, kSysPrlimit64, kSysSetregid, kSysSetgid,
+    kSysSetreuid, kSysSetuid, kSysSetresuid, kSysGetresuid, kSysSetresgid,
+    kSysGetresgid, kSysSetfsuid, kSysSetfsgid, kSysGetgroups, kSysSetgroups,
+    kSysGetrlimit, kSysSetrlimit, kSysPrctl, kSysClone, kSysUnshare, kSysClone3,
+    kSysGetuid, kSysGeteuid, kSysGetgid, kSysGetegid, kSysIoctl, kSysGetcwd,
+    kSysUmask, kSysInotifyAddWatch, kSysFanotifyMark, kSysNameToHandleAt,
+    kSysOpenTree};
 constexpr uint64_t    kTcgets                 = 0x5401;
 constexpr uint64_t    kTcsets                 = 0x5402;
 constexpr uint64_t    kTcsetsw                = 0x5403;
@@ -280,6 +286,11 @@ struct TraceeState {
   bool                               emulated_network_namespace    = false;
   bool                               emulated_user_namespace       = false;
   bool                               pending_netlink_route_fd      = false;
+  // socket(AF_NETLINK) in flight, and whether it creates a replacement socket.
+  bool                               pending_netlink_socket        = false;
+  bool                               pending_netlink_emulated      = false;
+  uint64_t                           pending_netlink_type          = 0;
+  uint64_t                           pending_netlink_protocol      = 0;
   bool                               pending_openat2_retry         = false;
   // The retried openat carries a rootfs path already resolved at openat2.
   bool                               retrying_openat2              = false;
@@ -1835,6 +1846,68 @@ void TrackEmulatedNetworkNamespaceFd(
   const int64_t fd                = static_cast<int64_t>(regs.regs[0]);
   if (fd >= 0 && fd <= INT_MAX) {
     state->emulated_netlink_route_fds.emplace(static_cast<int>(fd), 0);
+  }
+}
+
+// Netlink protocols that the host denies fail as if the kernel lacked them
+// (see FinishNetlinkSocket()), unless netlink_emulation replaces them.
+bool MaybeEmulateNetlinkSocket(
+    pid_t pid, TraceeState* state, user_pt_regs* regs) {
+  int64_t result = 0;
+  if (regs->regs[8] == kSysSocket && regs->regs[0] == kAfNetlink) {
+    const uint64_t type     = regs->regs[1];
+    const uint64_t protocol = regs->regs[2];
+    bool           emulated = false;
+    uint64_t       args[]   = {regs->regs[0], regs->regs[1], regs->regs[2]};
+    if (netlink_emulation.PrepareSocket(args, &result, &emulated)) {
+      SetEmulatedSyscallReturn(pid, state, regs, result);
+      return true;
+    }
+    std::copy(std::begin(args), std::end(args), regs->regs);
+    if (emulated && !SetRegs(pid, *regs)) {
+      __android_log_print(ANDROID_LOG_WARN, kLogTag,
+          "Failed to replace netlink socket for pid=%d", pid);
+      return true;
+    }
+    state->pending_netlink_socket   = true;
+    state->pending_netlink_emulated = emulated;
+    state->pending_netlink_type     = type;
+    state->pending_netlink_protocol = protocol;
+    // Other handlers still apply to protocols that are not replaced.
+    return emulated;
+  }
+  const uint64_t args[] = {regs->regs[0], regs->regs[1], regs->regs[2],
+      regs->regs[3], regs->regs[4], regs->regs[5]};
+  if (!netlink_emulation.Emulate(pid, regs->regs[8], args, &result)) {
+    return false;
+  }
+  SetEmulatedSyscallReturn(pid, state, regs, result);
+  return true;
+}
+
+void FinishNetlinkSocket(pid_t pid, TraceeState* state, user_pt_regs* regs) {
+  if (!state->pending_netlink_socket) {
+    return;
+  }
+  state->pending_netlink_socket = false;
+  if (regs->regs[8] != kSysSocket) {
+    return;
+  }
+  const auto result = static_cast<int64_t>(regs->regs[0]);
+  if (state->pending_netlink_emulated) {
+    netlink_emulation.FinishSocket(pid, result, state->pending_netlink_type,
+        state->pending_netlink_protocol);
+    return;
+  }
+  // Android denies apps most netlink protocols. A kernel built without them
+  // returns EPROTONOSUPPORT, which userland treats as an unavailable feature,
+  // while EACCES makes some programs fail.
+  if (result == -EACCES) {
+    regs->regs[0] = static_cast<uint64_t>(-EPROTONOSUPPORT);
+    if (!SetRegs(pid, *regs)) {
+      __android_log_print(ANDROID_LOG_WARN, kLogTag,
+          "Failed to rewrite netlink socket error for pid=%d", pid);
+    }
   }
 }
 
@@ -3798,8 +3871,9 @@ int TracerMain(const std::string& extract_dst_path,
         "Ownership initialization failed: %s", strerror(errno));
     return 1;
   }
-  normalized_rootfs   = owner_store.root();
-  ownership           = &owner_store;
+  normalized_rootfs = owner_store.root();
+  ownership         = &owner_store;
+  netlink_emulation.Probe();
   const uid_t app_uid = getuid();
   const gid_t app_gid = getgid();
   if (!PrepareSharedMemoryDirectory(normalized_rootfs)) {
@@ -4024,6 +4098,7 @@ int TracerMain(const std::string& extract_dst_path,
           }
           state.pending_executable.reset();
           TrackEmulatedNetworkNamespaceFd(&state, regs);
+          FinishNetlinkSocket(pid, &state, &regs);
           if (regs.regs[8] == kSysSendmsg ||
               (regs.regs[8] == kSysRecvmsg &&
                   static_cast<int64_t>(regs.regs[0]) >= 0)) {
@@ -4042,8 +4117,9 @@ int TracerMain(const std::string& extract_dst_path,
           // emulated new root, and its access was checked at openat2 entry.
           state.retrying_openat2 = false;
         } else if (is_syscall_entry) {
-          state.pending_openat2_retry = false;
-          state.retrying_openat2      = false;
+          state.pending_openat2_retry  = false;
+          state.retrying_openat2       = false;
+          state.pending_netlink_socket = false;
           if (regs.regs[8] == kSysSendmsg) {
             RewriteUnixCredentials(
                 pid, regs.regs[1], app_uid, app_gid, states, true);
@@ -4058,6 +4134,7 @@ int TracerMain(const std::string& extract_dst_path,
                   pid, normalized_rootfs, &state, &regs) &&
               !HandleVirtualFiles(
                   pid, normalized_rootfs, states, &state, &regs) &&
+              !MaybeEmulateNetlinkSocket(pid, &state, &regs) &&
               !MaybeEmulateNetworkNamespaceOperation(pid, &state, &regs) &&
               !MaybeEmulateGetcwd(pid, normalized_rootfs, &state, &regs) &&
               !MaybeEmulateProcReadlink(
@@ -4099,15 +4176,16 @@ int TracerMain(const std::string& extract_dst_path,
         if (ptrace(PTRACE_GETEVENTMSG, pid, nullptr, &new_pid) == 0 &&
             new_pid > 0) {
           tracked_pids.insert(static_cast<pid_t>(new_pid));
-          TraceeState child_state           = state;
-          child_state.expect_entry          = true;
-          child_state.blocked_syscall_retry = BlockedSyscallRetry::kNone;
-          child_state.entry_stop_pc         = 0;
-          child_state.options_applied       = false;
-          child_state.has_emulated_return   = false;
-          child_state.emulated_return       = 0;
-          child_state.pending_openat2_retry = false;
-          child_state.retrying_openat2      = false;
+          TraceeState child_state            = state;
+          child_state.expect_entry           = true;
+          child_state.blocked_syscall_retry  = BlockedSyscallRetry::kNone;
+          child_state.entry_stop_pc          = 0;
+          child_state.options_applied        = false;
+          child_state.has_emulated_return    = false;
+          child_state.emulated_return        = 0;
+          child_state.pending_openat2_retry  = false;
+          child_state.retrying_openat2       = false;
+          child_state.pending_netlink_socket = false;
           child_state.emulated_mountinfo_path.clear();
           child_state.unix_socket_alias_path.clear();
           child_state.unix_socket_alias_target.clear();

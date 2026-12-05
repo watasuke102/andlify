@@ -56,6 +56,7 @@ add_library(andlify_core STATIC
     ownership/ownership_persistence.cpp
     ownership/user_setup.cpp
     filesystem/virtual_filesystem.cpp
+    netlink_emulation.cpp
     path_rewrite.cpp
     power_supply.cpp
     ptrace_memory.cpp
